@@ -9,6 +9,10 @@ cp .env.example .env
 docker compose up -d --build --wait
 docker compose exec -T backend python -m scripts.seed_demo
 curl -fsS http://localhost:18438/health
+# 可选：播种“东楼下一面西窗”两类措施翻转演示（每类两张以上改造单、含队列排除与证据不足单）
+docker compose exec -T backend python -m scripts.seed_measure_compare
+# 可选：运行端到端测试（需可用的 PostgreSQL，设置 TEST_DATABASE_URL 或 DATABASE_URL）
+docker compose exec -T backend python -m pytest tests/ -q
 ```
 
 - HTTP 网关 18438、FastAPI 19438、PostgreSQL 17938。接口定义在 `/openapi.json`。
@@ -36,6 +40,7 @@ curl -fsS http://localhost:18438/health
 6. 施工后 21 天内在对应时段和天气下复查两窗。只补目标窗、漏查相邻的 E14 时，复勘拒绝并提示需要至少三组配对巡查日。
 7. 17:05 追加缺失对照记录后，设施主管对完整覆盖的路线执行复勘签署。交接材料包含改造单、每个前后轮次及两组观察率。
 8. 次日审计员核对 `GET /retrofits/{code}/follow-up`，复查处理为 `close_out` 或 `follow_up`，同一改造单只保留一张已签报告。
+9. 西楼下一面 west/mirror 窗 `LAN-W09` 选策：审计员调用 `GET /panes/LAN-W09/measure-comparison`，核对队列只含同楼同向同玻璃单据、每类至少两张单；默认逐单等权推荐 `exterior_pattern`，加 `?weighting=patrol_volume` 则按巡查量加权改荐 `external_screen`，响应内可逐单回查效应、权重与依据；主管用 `POST /panes/LAN-W09/measure-recommendations` 固化采用依据。已签单的晚到巡查修改返回 409，旧签报可经 `/follow-up/history` 与版本恢复接口找回；未签单的晚到更正经 `PUT /rounds/{code}/observations/{pane}` 写入并在比较中实时体现。
 
 ## 模型和复勘口径
 
@@ -44,6 +49,26 @@ curl -fsS http://localhost:18438/health
 同轮两窗须各覆盖至少 50%，有效分钟数为巡查分钟乘覆盖比例，各至少 12 分钟。施工当天剔除。跨前后窗口的配对要求对应时段与天气一致，且目标和对照的有效工作量分别相差不超过较大值的 25%。确定性最大匹配选出尽量多的配对巡查日，每天最多贡献一个时段，优先选有效覆盖较高的轮次。每侧须包含至少 3 个不同巡查日，目标和对照各累计至少 60 个有效分钟。签署报告计算目标前后观察率差减去对照前后观察率差，负值为 `close_out`，其余为 `follow_up`。
 
 玻璃材质和朝向枚举见 `catalog.py` 与馆窗迁移。巡查时段与天气见 `patrols.py` 和巡查迁移。措施枚举见 `retrofits.py` 与改造迁移。改造单状态 `planned`、`installed`、`certified` 由安装回执和签署结果导出。安装登记人与复勘签署人独立。建筑行锁协调巡查录入、安装证据和签署以固定报告当时的覆盖范围。
+
+## 措施比较与西窗选策
+
+东楼为下一面西窗选防撞措施时，复勘证据来自多张历史改造单。窗格面积与巡查工作量差异很大，直接合并原始鸟数会被一两扇大窗带偏，因此比较接口只使用**每张改造单自身的效应**（签署报告中的双重差分观察率差，已是每 100 有效分钟口径），不合并原始鸟数。
+
+- `GET /panes/{pane_code}/measure-comparison`（别名 `GET /buildings/{code}/measure-comparison?target_pane=...`、`GET /measure-comparisons?target_pane=...`、`GET /retrofits/measure-comparison?target_pane=...`，任意登录角色可读）。
+  - 队列只收与目标窗**同楼、同朝向、同玻璃材质**的改造单（按改造单目标窗匹配；单内对照窗本就满足同立面同材质等可比条件）。
+  - 每种措施至少有 **2 张不同改造单且各有当前效应**才进入推荐；不足时该组 `eligible=false`，若合格措施类别少于两类，顶层 `status="insufficient_evidence"`、`recommendation=null`，并在 `evidence_gaps` 逐条明说缺什么。
+  - 响应同时给出两种聚合，结论可能翻转：`weightings.equal_order` 为**逐单等权**算术平均；`weightings.patrol_volume` 为**按实际巡查量加权**，权重取各单当前报告 `metrics` 中施工前后 × 目标/对照四格的有效巡查分钟之和（`patrol_volume.weights` 暴露每单分钟数与权重份额，可用载荷重算）。效应越负表示撞窗下降越多，排序取最小者；`method_divergence` 标明两种口径是否推荐不同措施。
+  - 查询参数 `weighting=equal_order|patrol_volume`（默认 `equal_order`）决定顶层 `recommendation` 采用哪一口径及其 `adoption_basis`；`measures=exterior_pattern,external_screen` 可限定比较措施。
+  - `measures[].orders[]` 回查每张所用改造单：单号、状态、目标/对照窗、`current_effect`、来源（`signed_report` 或未签已装单的 `live_preview`）、报告版本、签署人/时间、巡查量分解、完整 `metrics` 与配对轮次，以及 `/retrofits/{code}`、`/retrofits/{code}/follow-up`、`/retrofits/{code}/follow-up/history` 链接；`adoption_basis.lineage` 汇总采用依据所涉全部单据。
+- `POST /panes/{pane_code}/measure-recommendations`（operator/admin）把当时的队列、双口径结果、推荐与依据固化为快照；`GET /panes/{pane_code}/measure-recommendations` 列历史，`GET /measure-recommendations/{id}` 回查整份快照。
+
+演示脚本 `python -m scripts.seed_measure_compare` 在 `LAN-EAST` 播种目标西窗 `LAN-W09`（west/mirror）与 7 张单：`exterior_pattern` 两张（大窗高量弱效应 WP01、小窗低量强效应 WP02）、`external_screen` 两张（大窗高量强效应 WS01、小窗低量中等 WS02）、`opaque_panel` 仅一张（门槛不达标），另有 west/clear 与 east/mirror 两张应被队列排除的单。构造数据下等权推荐 `exterior_pattern`（-2.667 对 -1.500），巡查量加权推荐 `external_screen`（-1.389 对 -1.111），并给出证据缺口。
+
+### 晚到巡查与已签报告保护
+
+- 晚到/更正巡查记录走 `PUT /rounds/{code}/observations/{pane_code}`（operator/admin），按 `(round_code,pane_code)` upsert；原有 `POST /rounds/{code}/observations` 同样经过校验。
+- 写入前检查该观测所属轮次日期是否落在某张**已签署**改造单的 ±21 天证据窗口且该窗是其目标/对照窗；命中则返回 `409` 并列出单号——**晚到记录只能更新未签单**（`planned`/`installed` 均可，比较接口对未签已装单实时计算当前效应）。已签单的巡查数据因此不会被晚到记录改写。
+- 签报改为版本留痕：`followup_reports` 仍每单一行当前报告（旧接口形状不变，新增 `report_version`），每次签署在 `followup_report_versions` 追加不可变快照。`GET /retrofits/{code}/follow-up/history` 列全部版本，`GET /retrofits/{code}/follow-up/versions/{version}` 取单版全文，`POST /retrofits/{code}/follow-up/versions/{version}/restore`（admin）把指定归档版本恢复为当前报告（台账不删改，恢复动作入审计）。已 `certified` 的单再次调用签署仍返回 409，不能经签署接口覆盖。
 
 ## 目录结构
 
@@ -59,16 +84,21 @@ curl -fsS http://localhost:18438/health
 │   │   └── queue_worker.py     从 PostgreSQL 取任务，执行后记录结果并更新 Redis 心跳
 │   ├── domain/                 窗格巡查、鸟撞风险筛查、防撞改造与复勘
 │   │   ├── routes.py           业务 API 的路由入口
-│   │   ├── patrols.py          保存鸟撞巡查及实际观测
+│   │   ├── patrols.py          保存鸟撞巡查及实际观测（含已签单证据冻结守卫）
 │   │   ├── risk_model.py       计算分窗鸟撞风险建议
 │   │   ├── matched_patrols.py  匹配可对照的改造前后巡查记录
-│   │   ├── reports.py          汇总改造复勘及原始巡查证据
+│   │   ├── reports.py          汇总改造复勘、版本留痕与原始巡查证据
+│   │   ├── measure_comparison.py  同朝向同玻璃跨单比较、双权重聚合与推荐快照
+│   │   ├── comparison_routes.py  措施比较与推荐快照 API
 │   │   ├── tasks.py            为 worker 注册本项目的异步任务
 │   │   └── seed.py             准备业务演示数据
-│   ├── migrations/             按编号执行的 PostgreSQL 迁移，覆盖窗格、巡查证据、风险筛查和改造复勘
-│   │   └── 001_core.sql        创建账号、审计事件和任务队列表
-│   └── scripts/                演示环境初始化命令
-│       └── seed_demo.py        初始化演示账号并导入业务样例
+│   ├── migrations/             按编号执行的 PostgreSQL 迁移，覆盖窗格、巡查证据、风险筛查、改造复勘与比较留痕
+│   │   ├── 001_core.sql        创建账号、审计事件和任务队列表
+│   │   └── 050_measure_comparison.sql  签报版本台账与措施推荐快照表
+│   ├── scripts/                演示环境初始化命令
+│   │   ├── seed_demo.py        初始化演示账号并导入业务样例
+│   │   └── seed_measure_compare.py  播种西窗两类措施等权/加权翻转场景
+│   └── tests/                  pytest 端到端测试（真实 uvicorn + HTTP，自带场景构造）
 ├── gateway/                    Nginx 网关配置
 │   └── default.conf            转发 HTTP 请求到 API，并限制登录频率
 ├── .env.example                本地启动所需的环境变量示例

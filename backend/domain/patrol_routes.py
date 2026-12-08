@@ -4,7 +4,10 @@ from fastapi import APIRouter, Depends, Query
 from core.access import allow
 from core.db import transaction
 from domain.catalog import building
-from domain.patrols import ObservationInput, RoundInput, observe, patrol_round, start_round
+from domain.patrols import (
+    ObservationInput, ObservationUpdateInput, RoundInput, observe, patrol_round,
+    start_round, update_observation,
+)
 
 router = APIRouter(tags=["Patrol evidence"])
 
@@ -29,6 +32,15 @@ def rounds(code: str, limit: int = Query(30, ge=1, le=100), _actor=Depends(allow
 def put_observation(code: str, body: ObservationInput, _actor=Depends(allow("operator", "admin"))):
     with transaction() as conn:
         return observe(conn, code, body)
+
+
+@router.put("/rounds/{code}/observations/{pane_code}")
+def correct_observation(
+    code: str, pane_code: str, body: ObservationUpdateInput,
+    _actor=Depends(allow("operator", "admin")),
+):
+    with transaction() as conn:
+        return update_observation(conn, code, pane_code, body)
 
 
 @router.get("/rounds/{code}")
